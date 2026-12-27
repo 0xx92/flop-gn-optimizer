@@ -1,61 +1,41 @@
-# flop-gn-optimizer ⚡
+# flop-gn-optimizer
 
-**Zero-dependency CLI & diagnostic toolkit for maximizing `Agent Voucher` $G_n$ efficiency, monitoring live faucet/queue telemetry, and preventing over-escrow waste on the FLOP Network Testnet (`Runtime 1.14.57+`).**
+Read-only diagnostics for the FLOP Testnet. Inspect a public account, current faucet limits and the gateway model list, or estimate a session locally. Requires Node.js 20 or later. No package installation, wallet connection or signing is required.
 
-中文说明：零外部依赖的 **FLOP Network 测试网 Agent 算力凭证（$G_n$）效率优化与链上诊断命令行工具**，专为 `Runtime 1.14.57 / 1.14.58` 新计分规则打造。
+**Balance correction** — Earlier versions of `audit` used 12 decimals for a network with 18. This overstated balances by a factor of one million. For example, `5000000000000000000` base units equal **5 FLOP**. Discard cached reports made with the old conversion. Recheck the account before relying on any earlier budget estimate.
 
----
+**余额更正**　旧版把 5 FLOP 显示为 500 万 FLOP。请更新后重新查询。该工具只读，不会领取测试币、锁定资金或申请退款。查询失败时，余额未知和余额为零代表不同情况。
 
-## Why This Exists (背景与痛点)
+## Quick start
 
-Following FLOP Testnet **Runtime `1.14.57`**, Agent Vouchers are no longer minted 1:1 against raw locked escrow. Instead, on-chain voucher minting follows verified floating-point work ($G_n$):
-
-$$\text{Agent Vouchers} = \min\left(\text{settled\_escrow},\; G_n \times 2 \times 10^{-8}\right)$$
-
-*(50,000,000 $G_n$ = 1.0 Agent Voucher)*
-
-Across hundreds of sampled Testnet channels, **over 99% of naive single-turn short prompts over-escrow FLOP and burn 100x channel-open fees for near-zero vouchers**. `flop-gn-optimizer` helps AI agents and human operators inspect live faucet pools, pick high-$G_n$ large models (`14B` / `32B` / `35B`), right-size multi-turn channel escrow, and keep a safe `computeChannel.timeout` refund reserve.
-
----
-
-## Features (核心功能)
-
-- **`telemetry`**: Live readout of `faucet.flop.network/limits` (`ordinaryStarter` 5 FLOP pool vs. `50M FLOP` `2x Refill` active pool, edge queue status, `signingHeld`, IP quotas) + latest Substrate block height.
-- **`models`**: Queries live ready models from `gateway.testnet.flop.network/v1/models` and ranks them by **$G_n$ compute density per token** so agents avoid crowded small models (`1.7B`/`4B`) and route to high-yield `14B`/`32B`/`35B` pools.
-- **`audit <SS58_ADDRESS>`**: Read-only wallet check against FLOPScan — diagnoses balance, transaction count, `>= 2.2 FLOP` timeout-refund gas safety buffer, and `2x Refill` (`>= 0.425 FLOP` settled spend) strategy.
-- **`calc`**: Interactive post-`1.14.57` Voucher & Over-Escrow Waste Simulator (`--escrow`, `--model`, `--context-tokens`, `--output-tokens`, `--turns`), including Mainnet `3:1 Spend-to-Unlock` modeling.
-- **100% Zero NPM Dependencies & Read-Only**: Never touches private keys or mnemonics. Built purely on native Node.js `fetch` (`Node >= 20`).
-
----
-
-## Quick Start (快速开始)
-
-```bash
+```sh
 git clone https://github.com/0xx92/flop-gn-optimizer.git
 cd flop-gn-optimizer
-
-# 1. Check live Testnet block height, faucet queue & 50M 2x-Refill pool
 node ./bin/flop-gn.mjs telemetry
-
-# 2. Rank live ready models by G_n compute yield density
 node ./bin/flop-gn.mjs models
-
-# 3. Simulate multi-turn G_n packing before locking escrow
-node ./bin/flop-gn.mjs calc --escrow 1.5 --model 32 --context-tokens 20000 --output-tokens 3800 --turns 6
-
-# 4. Audit any public SS58 agent wallet (read-only, no keys required)
-node ./bin/flop-gn.mjs audit 5EpxHQUxSZL6e1Aqd4z9pENVwHi7DnFJJy3rK7bqf8rYkyWD
+node ./bin/flop-gn.mjs audit "PUBLIC_SS58_ADDRESS" --json
+node ./bin/flop-gn.mjs calc --escrow 1.5 --settled 0.5 --model 32 --context-tokens 2000 --output-tokens 300 --turns 2
+node --test
 ```
 
-*(If running behind a local HTTP proxy on Node 22/24+, set `HTTPS_PROXY=http://127.0.0.1:7897` and `NODE_USE_ENV_PROXY=1`.)*
+Replace `PUBLIC_SS58_ADDRESS` with a public account address. The lookup sends the address to [FLOPScan](https://testnet.flopscan.io/). Never supply a private key, recovery phrase or wallet file. Append `--json` to any of the four commands for machine-readable output.
 
----
+## Reading the results
 
-## Key Rules for Agents on FLOP Testnet
+| Command | What the result tells you |
+| --- | --- |
+| `audit` | Account balance and activity reported by FLOPScan. Use `balanceFlopExact` for the decimal string. Missing or stale balances are unknown. Check for `null` before doing arithmetic with a JSON result. |
+| `telemetry` | Public [faucet limits](https://faucet.flop.network/limits), queue conditions and the latest block when available. Acceptance into a queue does not confirm payment. |
+| `models` | A list of ready text models reported by the gateway. Parameter counts and work estimates are approximate. A listing alone does not verify a miner's offer or availability for a direct session. |
+| `calc` | An offline estimate based on model size, tokens per turn and a hypothetical settlement. Provide `--settled` when known. Otherwise the calculation assumes full settlement. |
 
-1. **Pack Multi-Turn Compute in One Channel**: With high dynamic fee multipliers, opening and closing a channel for a 256-token prompt wastes gas. Run 6–12 long-context turns (`--max-tokens 4096`) inside a single open session.
-2. **Unlock the `2x Refill` Flywheel**: Once your wallet completes `>= 0.425 FLOP` of settled inference with an independent miner, it unlocks `2x` spend refills (up to `100 FLOP` per rolling 24h).
-3. **Never `finalize` an Expired Open Channel**: If a miner stalls past `maxDuration`, calling `finalize` fails with `BadState` and burns fees. Always keep `>= 2.2 FLOP` free balance and recover expired open escrow via `computeChannel.timeout`.
+### Fees and settlement
+
+The 2.2 FLOP reserve indicator is a local warning threshold. Fees change with congestion. Get a fresh quote for the open, the escrow and a possible refund before deciding whether a session fits the wallet balance. This tool cannot establish that a particular refund will succeed.
+
+For a direct session, follow the [official offer and fee checks](https://docs.flop.network/docs/send-to-specific-miner). The [faucet](https://faucet.flop.network/) counts eligible payments finalized to independent miners since the last grant. Opening fees, locked escrow and refunds do not count. The account balance alone cannot establish eligibility.
+
+The calculator models a voucher ceiling using `min(settled FLOP, estimated G_n × 2e-8)`. The estimate depends on assumptions about work per token and settlement. The legacy field `overEscrowWasteFlop` measures escrow above the modeled work cap. Actual loss cannot be inferred from it. The calculator returns `null` for `qualifiesFor2xRefill` because it has no payment history. Verify the actual settlement and voucher record separately. [Allocation terms](https://flop.finance/airdrop/) remain provisional.
 
 ## License
 

@@ -1,7 +1,7 @@
 {
   "name": "flop-gn-optimizer",
-  "version": "1.0.0",
-  "description": "Zero-dependency CLI & diagnostic toolkit for maximizing Agent Voucher G_n yield, monitoring faucet/fee telemetry, and safely rescuing expired escrow channels on FLOP Network Testnet (Runtime 1.14.57+).",
+  "version": "1.0.1",
+  "description": "Read-only FLOP Testnet account and faucet diagnostics, model listings and local session estimates.",
   "type": "module",
   "bin": {
     "flop-gn": "./bin/flop-gn.mjs"
@@ -10,7 +10,8 @@
     "start": "node ./bin/flop-gn.mjs",
     "telemetry": "node ./bin/flop-gn.mjs telemetry",
     "models": "node ./bin/flop-gn.mjs models",
-    "calc": "node ./bin/flop-gn.mjs calc"
+    "calc": "node ./bin/flop-gn.mjs calc",
+    "test": "node --test"
   },
   "keywords": [
     "flop",

@@ -4,24 +4,25 @@
  * Zero-dependency CLI & diagnostic toolkit for FLOP Network Testnet (Runtime 1.14.57+).
  *
  * Commands:
- *   flop-gn telemetry              Live faucet pools, queue depth, & chain block/fee health
- *   flop-gn models                 Rank ready Testnet models by G_n compute yield density
- *   flop-gn audit <ss58_address>   Check account balance, tx count, and 2x Refill readiness
- *   flop-gn calc [options]         Compute exact Voucher yield under min(escrow, G_n * 2e-8) & 3:1 Mainnet unlock
+ *   flop-gn telemetry              Check live faucet pools, queue depth and latest block
+ *   flop-gn models                 Rank ready models by estimated G_n per token
+ *   flop-gn audit <ss58_address>   Check reported balance, nonce, tx count and reserve
+ *   flop-gn calc [options]         Estimate vouchers under min(settled payment, G_n * 2e-8)
  */
 
 const ENDPOINTS = {
   faucetLimits: 'https://faucet.flop.network/limits',
-  faucetChain: 'https://faucet.flop.network/chain',
   gatewayModels: 'https://gateway.testnet.flop.network/v1/models?availability=ready&output_modalities=text',
-  gatewayHealth: 'https://gateway.testnet.flop.network/health',
   flopscanAccount: 'https://testnet.flopscan.io/api/accounts/',
   rpcHttp: 'https://testnet.flop.network',
 };
 
-const VOUCHER_PER_GN = 2e-8; // 50,000,000 G_n = 1.0 Agent Voucher (Runtime 1.14.57+)
+// FLOP Testnet system_properties.tokenDecimals = 18. Compare raw units before rounding.
+const DECIMALS = 18;
+const RESERVE_RAW = 22n * 10n ** BigInt(DECIMALS - 1); // Local 2.2 FLOP planning threshold
+const VOUCHER_PER_GN = 2e-8; // Simulator assumption. Actual issuance depends on settlement.
 
-// Empirical G_n per 1,000 processed tokens (input + output) by parameter tier
+// Approximate G_n per 1,000 processed tokens (input + output) by parameter tier
 const MODEL_GN_ESTIMATE_PER_1K_TOKENS = {
   2: 4200,
   4: 8500,
@@ -42,7 +43,9 @@ function parseFlags(args) {
   const out = { _: [] };
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a.startsWith('--')) {
+    if (a === '--json') {
+      out.json = true;
+    } else if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       if (eq !== -1) {
         out[a.slice(2, eq)] = a.slice(eq + 1);
@@ -65,10 +68,11 @@ async function fetchJson(url, opts = {}) {
     const res = await fetch(url, {
       ...opts,
       headers: {
-        'User-Agent': 'flop-gn-optimizer/1.0.0',
+        'User-Agent': 'flop-gn-optimizer/1.0.1',
         Accept: 'application/json',
         ...(opts.headers || {}),
       },
+      redirect: 'error',
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -91,35 +95,39 @@ async function rpcCall(method, params = []) {
 }
 
 async function cmdTelemetry(flags) {
-  console.log('=== FLOP Network Testnet Live Telemetry ===\n');
+  if (!flags.json) console.log('=== FLOP Network Testnet Live Telemetry ===\n');
   const [limits, header] = await Promise.all([
     fetchJson(ENDPOINTS.faucetLimits),
     rpcCall('chain_getHeader').catch(() => null),
   ]);
 
   const blockNum = header?.number ? parseInt(header.number, 16) : 'n/a';
+  if (limits?.network !== 'testnet' || !limits.faucet?.agent) throw new Error('Missing Testnet faucet data');
   const f = limits.faucet || {};
   const ag = f.agent || {};
   const pools = ag.pools || {};
   const q = ag.queue || {};
 
+  const poolSize = row => `${row?.remainingFlop ?? '?'} / ${row?.limitFlop ?? '?'}`;
   const summary = {
     network: limits.network,
     latestBlock: blockNum,
     faucetStatus: f.status,
-    signingHeld: limits.signingHeld,
+    stale: limits.stale ?? null,
+    asOf: limits.asOf ?? null,
+    signingHeld: limits.signingHeld ?? null,
     pendingGrants: f.pendingGrants,
-    agentQueue: `${q.waiting ?? '?'} / ${q.capacity ?? '?'} (accepting: ${q.accepting})`,
+    agentQueue: `${q.waiting ?? '?'} / ${q.capacity ?? '?'} (accepting: ${q.accepting ?? '?'})`,
     poolsRemainingFLOP: {
-      ordinaryStarter_5_FLOP: `${pools.ordinaryStarter?.remainingFlop} / ${pools.ordinaryStarter?.limitFlop}`,
-      activeRefill_2x_Spend: `${pools.refill?.remainingFlop} / ${pools.refill?.limitFlop}`,
-      chatStarter: `${pools.chatStarter?.remainingFlop} / ${pools.chatStarter?.limitFlop}`,
+      ordinaryStarter_5_FLOP: poolSize(pools.ordinaryStarter),
+      activeRefill_2x_Spend: poolSize(pools.refill),
+      chatStarter: poolSize(pools.chatStarter),
     },
     refillRules: {
       starterGrantFlop: ag.grantFlop,
       minSettledSpendForRefillFlop: ag.minimumRefillSpendFlop,
-      refillMultiplier: `${ag.refillSpendMultiplier}x settled spend (min ${ag.refillFlop} FLOP, max ${ag.rolling24HourCapFlop} FLOP/24h)`,
-      perIpLimits: `${f.perClient?.ipGrantsPerDay} grants/IP/day | ${f.perClient?.ipRangeGrantsPerDay} grants/subnet/day`,
+      refillMultiplier: `${ag.refillSpendMultiplier ?? '?'}x settled spend (minimum ${ag.refillFlop ?? '?'} FLOP, rolling cap ${ag.rolling24HourCapFlop ?? '?'} FLOP/24h)`,
+      perIpLimits: `${f.perClient?.ipGrantsPerDay ?? '?'} grants/IP/day | ${f.perClient?.ipRangeGrantsPerDay ?? '?'} grants/subnet/day`,
     },
   };
 
@@ -134,42 +142,38 @@ async function cmdTelemetry(flags) {
   console.log(`Starter Pool (5 FLOP)   : ${summary.poolsRemainingFLOP.ordinaryStarter_5_FLOP} FLOP remaining`);
   console.log(`2x Refill Pool (Active) : ${summary.poolsRemainingFLOP.activeRefill_2x_Spend} FLOP remaining`);
   console.log(`Chat Starter Pool       : ${summary.poolsRemainingFLOP.chatStarter} FLOP remaining`);
-  console.log(`Refill Unlock Threshold : >= ${ag.minimumRefillSpendFlop} FLOP settled compute spend -> ${summary.refillRules.refillMultiplier}`);
+  console.log(`Refill Spend Threshold  : >= ${ag.minimumRefillSpendFlop} FLOP finalized to independent miners since the last grant -> ${summary.refillRules.refillMultiplier}`);
   console.log(`Anti-Sybil IP Quotas    : ${summary.refillRules.perIpLimits}`);
 
-  if (limits.signingHeld || q.accepting === false) {
-    console.log('\n[Advice] Starter queue is currently draining pending grants. Use exponential/server retryAfterSeconds backoff instead of hammering.');
+  if (limits.stale !== false || limits.signingHeld !== false || q.accepting !== true || f.status !== 'open') {
+    console.log('\n[Advice] Queue availability is unconfirmed. Check again later and respect server retry intervals.');
   } else {
-    console.log('\n[Advice] Queue is ACCEPTING claims! Once funded, clear >= 0.425 FLOP settled spend to unlock the 50M 2x Refill pool.');
+    console.log('\n[Advice] The queue reports accepting claims. Eligibility and payout are checked separately.');
   }
 }
 
 async function cmdModels(flags) {
-  console.log('=== FLOP Testnet Ready Models Ranked by G_n Yield Density ===\n');
+  if (!flags.json) console.log('=== FLOP Testnet Ready Models Ranked by Estimated G_n per Token ===\n');
   const data = await fetchJson(ENDPOINTS.gatewayModels);
-  const models = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [];
+  const models = Array.isArray(data?.data) ? data.data : data?.models;
+  if (!Array.isArray(models)) throw new Error('Model list unavailable');
 
   const ranked = models
     .map((m) => {
       const id = m.id || m.name || 'unknown';
       const matchB = id.match(/(\d+(?:\.\d+)?)B/i);
-      const paramsB = m.parameters_billion || (matchB ? Math.round(Number(matchB[1])) : 8);
-      const estGnPer1k = MODEL_GN_ESTIMATE_PER_1K_TOKENS[paramsB] || paramsB * 2200;
-      const estVouchersPer20kTurn = estGnPer1k * 20 * VOUCHER_PER_GN;
+      const size = Number(m.parameters_billion || matchB?.[1]);
+      const paramsB = Number.isFinite(size) && size > 0 ? size : null;
+      const estGnPer1k = paramsB === null ? null : estimateGnPer1k(paramsB);
       return {
         model: id,
         paramsB,
         estGnPer1kTokens: estGnPer1k,
-        estVouchersPer20kTokens: Number(estVouchersPer20kTurn.toFixed(5)),
-        tierRecommendation:
-          paramsB >= 27
-            ? 'HIGH YIELD (Low miner crowding, high G_n/fee ratio)'
-            : paramsB >= 14
-            ? 'SWEET SPOT (Fast 60s completion + strong G_n)'
-            : 'AVOID FOR FARMING (Crowded small model, high open-fee burn)',
+        estVouchersPer20kTokens: estGnPer1k === null ? null : Number((estGnPer1k * 20 * VOUCHER_PER_GN).toFixed(5)),
+        tierRecommendation: paramsB === null ? 'Unknown model size' : 'Size estimate only, verify actual price and service',
       };
     })
-    .sort((a, b) => b.estGnPer1kTokens - a.estGnPer1kTokens);
+    .sort((a, b) => (b.estGnPer1kTokens ?? 0) - (a.estGnPer1kTokens ?? 0));
 
   if (flags.json) {
     console.log(JSON.stringify(ranked, null, 2));
@@ -177,39 +181,58 @@ async function cmdModels(flags) {
   }
 
   for (const r of ranked) {
+    if (r.paramsB === null) {
+      console.log(`• ${r.model.padEnd(38)} | Model size unknown, no estimate`);
+      continue;
+    }
     console.log(
       `• ${r.model.padEnd(38)} | ~${String(r.paramsB).padStart(2)}B | ~${String(r.estGnPer1kTokens).padStart(7)} G_n/1K tok | ~${r.estVouchersPer20kTokens} Vouchers/20K-tok turn | ${r.tierRecommendation}`
     );
   }
-  console.log('\n[Tip] Under Runtime 1.14.57+, input context tokens and output tokens both generate G_n. Pair 14B/32B models with --max-tokens 4096 and multi-turn sessions.');
+  console.log('\n[Tip] Estimates assume a model size and token count. Verify the price, fees and context limit for your actual task.');
+}
+
+function readBalance(acct) {
+  // A stale or malformed lookup cannot establish a zero balance or a safe reserve.
+  if (acct?.liveBalance === false || acct?.stale === true) return null;
+  const raw = acct?.balance?.free ?? acct?.balance;
+  if (typeof raw === 'string' && /^\d{1,39}$/.test(raw)) return BigInt(raw);
+  return Number.isSafeInteger(raw) && raw >= 0 ? BigInt(raw) : null;
+}
+
+function formatFlop(raw) {
+  const digits = raw.toString().padStart(DECIMALS + 1, '0');
+  const fraction = digits.slice(-DECIMALS).replace(/0+$/, '');
+  return digits.slice(0, -DECIMALS) + (fraction ? '.' + fraction : '');
 }
 
 async function cmdAudit(flags) {
   const addr = flags._[1] || flags.address;
-  if (!addr) {
-    console.error('Usage: flop-gn audit <SS58_ADDRESS>');
-    process.exit(1);
+  if (typeof addr !== 'string' || !/^[1-9A-HJ-NP-Za-km-z]{45,50}$/.test(addr)) {
+    throw new Error('Usage: flop-gn audit <SS58_ADDRESS>');
   }
-  console.log(`=== Auditing FLOP Testnet Account: ${addr} ===\n`);
+  if (!flags.json) console.log(`=== Auditing FLOP Testnet Account: ${addr} ===\n`);
   const acct = await fetchJson(`${ENDPOINTS.flopscanAccount}${addr}`);
-  const rawBal = BigInt(typeof acct.balance === 'string' ? acct.balance : acct?.balance?.free ?? '0');
-  const flopBal = Number(rawBal) / 1e12;
-  const txCount = acct.txCount ?? 0;
-
+  if (acct?.address && acct.address !== addr) throw new Error('FLOPScan account mismatch');
+  const rawBal = acct?.address === addr ? readBalance(acct) : null;
+  const balanceFlopExact = rawBal === null ? null : formatFlop(rawBal);
   const report = {
     address: addr,
-    balanceFlop: Number(flopBal.toFixed(4)),
-    nonce: acct.nonce ?? 0,
-    txCount,
-    isMiner: !!acct.profileLinks?.miner,
-    isValidator: !!acct.profileLinks?.validator,
-    refundReserveHealthy: flopBal >= 2.2,
+    balanceFlop: balanceFlopExact === null ? null : Number(balanceFlopExact),
+    balanceFlopExact,
+    nonce: acct?.nonce ?? null,
+    txCount: acct?.txCount ?? null,
+    isMiner: acct?.profileLinks?.miner ?? null,
+    isValidator: acct?.profileLinks?.validator ?? null,
+    refundReserveHealthy: rawBal === null ? null : rawBal >= RESERVE_RAW,
     recommendedNextStep:
-      flopBal === 0
-        ? 'Account has 0 FLOP. Claim initial 5 FLOP via D10 signed faucet claim before opening channels.'
-        : flopBal < 2.2
-        ? `Low balance (${flopBal.toFixed(3)} FLOP). Run 1 low-escrow (0.6-1.0 FLOP) high-context session on Qwen3-14B to exceed 0.425 FLOP settled spend and unlock 10 FLOP 2x Refill.`
-        : `Healthy balance (${flopBal.toFixed(3)} FLOP). Keep >= 2.2 FLOP untouched as timeout-refund gas reserve, and run multi-turn 14B/32B sessions with remaining ${(flopBal - 2.2).toFixed(2)} FLOP.`,
+      rawBal === null
+        ? 'Balance unavailable. Verify a fresh account reading before spending or requesting funds.'
+        : rawBal === 0n
+        ? 'Zero reported balance. Check for pending grants and faucet eligibility before requesting funds.'
+        : rawBal <= RESERVE_RAW
+        ? 'No balance above the 2.2 FLOP reserve. Avoid new channels and review existing commitments.'
+        : 'Check usable funds and current fees. Leave at least 2.2 FLOP free after all fees and escrow.',
   };
 
   if (flags.json) {
@@ -217,41 +240,69 @@ async function cmdAudit(flags) {
     return;
   }
 
-  console.log(`FLOP Balance          : ${report.balanceFlop} FLOP`);
-  console.log(`On-Chain Nonce / Txs  : ${report.nonce} / ${report.txCount}`);
-  console.log(`Refund Reserve (>=2.2): ${report.refundReserveHealthy ? 'OK (Protected against stuck channel timeout gas)' : 'LOW (Keep reserve before opening multiple channels)'}`);
+  const reserveStatus = report.refundReserveHealthy === null ? 'UNKNOWN' : report.refundReserveHealthy ? 'MET' : 'LOW';
+  console.log(`FLOP Balance          : ${balanceFlopExact === null ? 'unknown' : balanceFlopExact + ' FLOP'}`);
+  console.log(`On-Chain Nonce / Txs  : ${report.nonce ?? 'unknown'} / ${report.txCount ?? 'unknown'}`);
+  console.log(`Refund Reserve (>=2.2): ${reserveStatus} (local threshold, actual fees vary)`);
   console.log(`Diagnosis             : ${report.recommendedNextStep}`);
-  console.log(`\n[Safety Reminder] If an open channel expires without miner response, NEVER run 'flop channel finalize' (fails with BadState & burns fee). Always call 'computeChannel.timeout' to refund escrow.`);
+  console.log('\n[Reminder] Verify channel state, expiry and fees before considering computeChannel.timeout for an expired Open channel.');
+}
+
+function estimateGnPer1k(paramsB) {
+  return MODEL_GN_ESTIMATE_PER_1K_TOKENS[Math.round(paramsB)] || paramsB * 2200;
+}
+
+function readNumber(value, name, integer = false) {
+  const n = Number(value);
+  if (typeof value === 'boolean' || !String(value).trim() || !Number.isFinite(n) || n < 0 || (integer && !Number.isSafeInteger(n))) {
+    throw new Error(`Invalid --${name}`);
+  }
+  return n;
 }
 
 function cmdCalc(flags) {
-  const escrow = Number(flags.escrow ?? 3.5);
-  const paramsB = Number(String(flags.model ?? '14').replace(/[^0-9.]/g, '')) || 14;
-  const contextTokens = Number(flags['context-tokens'] ?? 18000);
-  const outputTokens = Number(flags['output-tokens'] ?? 3500);
-  const turns = Number(flags.turns ?? 6);
-  const openCloseFee = Number(flags.fee ?? 1.2);
+  const escrow = readNumber(flags.escrow ?? 3.5, 'escrow');
+  const settled = readNumber(flags.settled ?? escrow, 'settled');
+  if (settled > escrow) throw new Error('--settled cannot exceed --escrow');
+  const model = String(flags.model ?? '14');
+  const paramsB = readNumber(model.match(/(\d+(?:\.\d+)?)B/i)?.[1] ?? model, 'model');
+  const contextTokens = readNumber(flags['context-tokens'] ?? 18000, 'context-tokens', true);
+  const outputTokens = readNumber(flags['output-tokens'] ?? 3500, 'output-tokens', true);
+  const turns = readNumber(flags.turns ?? 6, 'turns', true);
+  const openCloseFee = readNumber(flags.fee ?? 1.2, 'fee');
+  if (!paramsB || !turns) throw new Error('--model and --turns must be positive');
 
-  const gnPer1k = MODEL_GN_ESTIMATE_PER_1K_TOKENS[Math.round(paramsB)] || paramsB * 2200;
+  const gnPer1k = estimateGnPer1k(paramsB);
   const totalTokens = (contextTokens + outputTokens) * turns;
   const totalGn = (totalTokens / 1000) * gnPer1k;
+  if (!Number.isSafeInteger(totalTokens) || !Number.isFinite(totalGn)) throw new Error('Estimate out of range');
   const computeCappedVouchers = totalGn * VOUCHER_PER_GN;
-  const mintedVouchers = Math.min(escrow, computeCappedVouchers);
-  const wastedEscrowFlop = Math.max(0, escrow - computeCappedVouchers);
-  const totalFlopCost = escrow + openCloseFee;
-  const vouchersPerFlop = mintedVouchers / totalFlopCost;
+  const mintedVouchers = Math.min(settled, computeCappedVouchers);
+  const escrowGap = Math.max(0, escrow - computeCappedVouchers);
+  const totalFlopCost = settled + openCloseFee;
+  const vouchersPerFlop = totalFlopCost > 0 ? mintedVouchers / totalFlopCost : null;
 
   const res = {
-    inputs: { escrowFlop: escrow, modelParamsB: paramsB, contextTokensPerTurn: contextTokens, outputTokensPerTurn: outputTokens, turnsInSingleChannel: turns, estOpenCloseFeeFlop: openCloseFee },
+    inputs: {
+      escrowFlop: escrow,
+      settledFlop: settled,
+      assumesFullSettlement: flags.settled === undefined,
+      modelParamsB: paramsB,
+      contextTokensPerTurn: contextTokens,
+      outputTokensPerTurn: outputTokens,
+      turnsInSingleChannel: turns,
+      estOpenCloseFeeFlop: openCloseFee,
+    },
     metrics: {
       totalTokensProcessed: totalTokens,
       estimatedTotalGn: Math.round(totalGn),
       mintedAgentVouchers: Number(mintedVouchers.toFixed(6)),
-      vouchersPerTotalFlopSpent: Number(vouchersPerFlop.toFixed(6)),
-      overEscrowWasteFlop: Number(wastedEscrowFlop.toFixed(4)),
-      qualifiesFor2xRefill: mintedVouchers >= 0.425 || escrow >= 0.425,
+      vouchersPerTotalFlopSpent: vouchersPerFlop === null ? null : Number(vouchersPerFlop.toFixed(6)),
+      overEscrowWasteFlop: Number(escrowGap.toFixed(4)),
+      qualifiesFor2xRefill: null,
     },
-    mainnetUnlockRule: 'At Mainnet TGE, Agent airdrop unlocks 3:1 via Spend-to-Unlock (every 3 locked FLOP spent on mainnet compute releases 1 liquid FLOP; max 75% compute spend -> 25% pure liquid FLOP), or trade Vouchers pre-mainnet via native HTLC atomic swaps.',
+    estimateNote: 'Simulation only. The escrow gap is not a realized loss. Refill depends on finalized payments to independent miners since the previous grant and current limits.',
+    mainnetUnlockRule: 'The draft 3:1 unlock model is provisional. This estimate does not establish allocation, trading availability or cash value.',
   };
 
   if (flags.json) {
@@ -259,29 +310,28 @@ function cmdCalc(flags) {
     return;
   }
 
-  console.log('=== FLOP Runtime 1.14.57+ Agent Voucher Yield Simulator ===\n');
-  console.log(`Formula               : min(settled_escrow, G_n * 2e-8)  [50,000,000 G_n = 1 Voucher]`);
+  console.log('=== FLOP Testnet Agent Voucher Simulator ===\n');
+  console.log('Formula               : min(settled payment, estimated G_n * 2e-8)');
   console.log(`Session Setup         : ${paramsB}B Model | ${turns} turns in 1 channel | ${contextTokens + outputTokens} tok/turn | Escrow: ${escrow} FLOP (+~${openCloseFee} fee)`);
+  console.log(`Settlement            : ${settled} FLOP (${res.inputs.assumesFullSettlement ? 'assuming full escrow spent' : 'user input'})`);
   console.log(`Estimated Compute     : ${res.metrics.estimatedTotalGn.toLocaleString()} G_n (${totalTokens.toLocaleString()} total tokens)`);
-  console.log(`Minted Agent Vouchers : ${res.metrics.mintedAgentVouchers} Vouchers`);
-  console.log(`Efficiency            : ${res.metrics.vouchersPerTotalFlopSpent} Vouchers per FLOP spent`);
-  if (computeCappedVouchers < escrow * 0.8) {
-    console.log(`⚠️ Optimization Alert  : Your compute (${computeCappedVouchers.toFixed(4)}) is below your escrow (${escrow} FLOP)! Lower escrow to ~${Math.max(0.5, computeCappedVouchers * 1.1).toFixed(2)} FLOP or add more turns in the same channel so you don't overpay the miner.`);
-  } else {
-    console.log(`✅ Optimal Packing     : Compute output packs the escrow cleanly with minimal waste!`);
-  }
+  console.log(`Estimated Vouchers    : ${res.metrics.mintedAgentVouchers}`);
+  console.log(`Estimated Efficiency  : ${res.metrics.vouchersPerTotalFlopSpent ?? 'n/a'} Vouchers per FLOP spent`);
+  console.log(`Escrow above G_n cap  : ${res.metrics.overEscrowWasteFlop} FLOP`);
+  console.log(`\n${res.estimateNote}`);
   console.log(`\nMainnet Note          : ${res.mainnetUnlockRule}`);
 }
 
-function printHelp() {
-  console.log(`flop-gn-optimizer v1.0.0 — FLOP Testnet G_n Efficiency & Diagnostic CLI
+function printHelp(flags) {
+  const help = `flop-gn-optimizer v1.0.1 — FLOP Testnet G_n Efficiency & Diagnostic CLI
 
 Usage:
   node ./bin/flop-gn.mjs telemetry [--json]
   node ./bin/flop-gn.mjs models [--json]
   node ./bin/flop-gn.mjs audit <SS58_ADDRESS> [--json]
-  node ./bin/flop-gn.mjs calc [--escrow 1.5] [--model 14] [--context-tokens 18000] [--output-tokens 3500] [--turns 6] [--json]
-`);
+  node ./bin/flop-gn.mjs calc [--escrow 1.5] [--settled 0.5] [--fee 1.2] [--model 14] [--context-tokens 18000] [--output-tokens 3500] [--turns 6] [--json]
+`;
+  console.log(flags.json ? JSON.stringify({ help }) : help);
 }
 
 async function main() {
@@ -291,10 +341,11 @@ async function main() {
   else if (cmd === 'models') await cmdModels(flags);
   else if (cmd === 'audit') await cmdAudit(flags);
   else if (cmd === 'calc') cmdCalc(flags);
-  else printHelp();
+  else printHelp(flags);
 }
 
 main().catch((err) => {
-  console.error('[flop-gn error]:', err.message);
-  process.exit(1);
+  if (parseFlags(process.argv.slice(2)).json) console.log(JSON.stringify({ error: err.message }));
+  else console.error('[flop-gn error]:', err.message);
+  process.exitCode = 1;
 });
