@@ -1,0 +1,28 @@
+{
+  "name": "flop-gn-optimizer",
+  "version": "1.0.0",
+  "description": "Zero-dependency CLI & diagnostic toolkit for maximizing Agent Voucher G_n yield, monitoring faucet/fee telemetry, and safely rescuing expired escrow channels on FLOP Network Testnet (Runtime 1.14.57+).",
+  "type": "module",
+  "bin": {
+    "flop-gn": "./bin/flop-gn.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/flop-gn.mjs",
+    "telemetry": "node ./bin/flop-gn.mjs telemetry",
+    "models": "node ./bin/flop-gn.mjs models",
+    "calc": "node ./bin/flop-gn.mjs calc"
+  },
+  "keywords": [
+    "flop",
+    "flop-network",
+    "ai-agents",
+    "decentralized-ai",
+    "proof-of-inference",
+    "vouchers",
+    "substrate"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}

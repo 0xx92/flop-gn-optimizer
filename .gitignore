@@ -1,0 +1,8 @@
+node_modules/
+*.keystore.json
+*wallet*.json
+.env
+.env.*
+*.log
+*.pem
+*.key
